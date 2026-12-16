@@ -5,7 +5,7 @@ import ListToolbar from '../ListToolbar.jsx';
 import { MacroPills, fmt, recipeN } from '../nutrition.jsx';
 import { loadIngredients } from '../lookup.js';
 import { Editor as IngredientEditor } from './Ingredients.jsx';
-import { Chips, Field, Page, Select, num, useAsync, useSet, useUI } from '../ui.jsx';
+import { Chips, Field, Page, SearchPick, Select, num, useAsync, useSet, useUI } from '../ui.jsx';
 
 export function AddToPlan({ r, source, close }) {
   const { run } = useUI();
@@ -40,6 +40,20 @@ export function AddToPlan({ r, source, close }) {
 
 function Detail({ r, source, reload, close, edit }) {
   const { run, confirm, openModal } = useUI();
+  /** Save a copy of this catalog recipe (with its photo) to My recipes; returns the new id. */
+  const copyToMine = async () => {
+    const created = await api.createRecipe({ name: r.name, category: r.category, servings: r.servings, description: r.description, instructions: r.instructions,
+      ingredients: r.ingredients.map(i => ({ ...ref(i.ingredient_source, refId(i)), quantity: i.quantity })), diet_tag_ids: (r.diet_tags ?? []).map(t => t.id) });
+    const url = recipeImage(r);
+    if (url && created?.id) {
+      try {
+        const blob = await (await fetch(url, { mode: 'cors', cache: 'no-store' })).blob();
+        const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+        await api.uploadRecipeImage(created.id, new File([blob], `image.${ext}`, { type: blob.type || 'image/jpeg' }));
+      } catch (e) { console.warn('Could not copy recipe image', e); }
+    }
+    return created.id;
+  };
   return (
     <RecipeView r={r} close={close}
       top={<button className="btn big" style={{ width: '100%', marginTop: 14 }} onClick={() => openModal('Add to meal plan', c => <AddToPlan r={r} source={source} close={c} />)}>Add to Meal Plan</button>}
@@ -47,23 +61,11 @@ function Detail({ r, source, reload, close, edit }) {
         {source === 'ACCOUNT' ? (<>
           <button className="btn" onClick={() => { close(); edit(r); }}>Edit</button>
           <button className="btn ghost" onClick={async () => { if (await confirm(`Delete "${r.name}"?`) && await run(() => api.deleteRecipe(r.id), 'Deleted')) { close(); reload(); } }}>Delete</button>
-        </>) : (
-          <button className="btn" onClick={async () => {
-            const ok = await run(async () => {
-              const created = await api.createRecipe({ name: r.name, category: r.category, servings: r.servings, description: r.description, instructions: r.instructions,
-                ingredients: r.ingredients.map(i => ({ ...ref(i.ingredient_source, refId(i)), quantity: i.quantity })), diet_tag_ids: (r.diet_tags ?? []).map(t => t.id) });
-              const url = recipeImage(r);
-              if (url && created?.id) {
-                try {
-                  const blob = await (await fetch(url, { mode: 'cors', cache: 'no-store' })).blob();
-                  const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
-                  await api.uploadRecipeImage(created.id, new File([blob], `image.${ext}`, { type: blob.type || 'image/jpeg' }));
-                } catch (e) { console.warn('Could not copy recipe image', e); }
-              }
-            }, 'Copied to My recipes');
-            if (ok) { close(); reload('ACCOUNT'); }
-          }}>Copy to my recipes</button>
-        )}
+        </>) : (<>
+          {/* Catalog recipes are read-only: Edit saves a copy to My recipes and opens that. */}
+          <button className="btn" onClick={async () => { const copy = await run(async () => api.recipe(await copyToMine()), 'Saved a copy to My recipes'); if (copy) { close(); reload('ACCOUNT'); edit(copy); } }}>Edit</button>
+          <button className="btn ghost" onClick={async () => { if (await run(copyToMine, 'Copied to My recipes')) { close(); reload('ACCOUNT'); } }}>Copy to my recipes</button>
+        </>)}
         <button className="btn ghost" onClick={() => window.print()}>Print</button>
       </>} />
   );
@@ -112,7 +114,7 @@ function Editor({ existing, close, onSaved }) {
   if (!data) return <p className="muted">Loading…</p>;
   const { ing, tags } = data;
   const all = [...ing.list, ...extra];
-  const options = all.map(i => [`${i.source}:${i.id}`, `${i.name} (${i.unit})${i.source === 'CATALOG' ? ' · catalog' : ''}`]);
+  const items = all.map(i => ({ key: `${i.source}:${i.id}`, label: `${i.name} (${i.unit})${i.source === 'CATALOG' ? ' · catalog' : ''}` }));
   const upd = (idx, patch) => setRows(rs => rs.map((x, k) => (k === idx ? { ...x, ...patch } : x)));
 
   const save = async () => {
@@ -126,7 +128,7 @@ function Editor({ existing, close, onSaved }) {
         await api.updateRecipe(id, payload);
         const after = new Set(rows.map(x => `${x.source}:${x.id}`));
         for (const i of r.ingredients) if (!after.has(`${i.ingredient_source}:${refId(i)}`)) await api.removeRecipeIngredient(id, refId(i), i.ingredient_source);
-        for (const x of rows) await api.setRecipeIngredient(id, x.id, x.quantity, x.source);
+        for (const x of rows) if (x.id) await api.setRecipeIngredient(id, x.id, x.quantity, x.source);
         const old = new Set((r.diet_tags ?? []).map(t => t.id));
         for (const t of tagIds) if (!old.has(t)) await api.assignTag(id, t);
         for (const t of old) if (!tagIds.has(t)) await api.removeTag(id, t);
@@ -147,7 +149,7 @@ function Editor({ existing, close, onSaved }) {
       <label>Ingredients</label>
       {rows.map((row, idx) => (
         <div key={idx} className="row" style={{ marginBottom: 6 }}>
-          <Select style={{ flex: 2 }} value={`${row.source}:${row.id}`} options={options} onChange={e => { const [s, ...id] = e.target.value.split(':'); upd(idx, { source: s, id: id.join(':') }); }} />
+          <div style={{ flex: 2, minWidth: 0 }}><SearchPick autoFocus={!row.id} items={items} value={row.id ? `${row.source}:${row.id}` : ''} onChange={k => { const [s, ...id] = k.split(':'); upd(idx, { source: s, id: id.join(':') }); }} placeholder="Type an ingredient…" /></div>
           <input type="number" min="0" step="any" style={{ flex: 1 }} value={row.quantity} onChange={e => upd(idx, { quantity: +e.target.value })} />
           <button className="btn ghost sm" onClick={() => setRows(rs => rs.filter((_, k) => k !== idx))}>×</button>
         </div>
@@ -198,8 +200,8 @@ export default function Recipes() {
       <ListToolbar
         title="🍳 Recipes"
         actions={<>
-          <div className="seg srctoggle" role="group" aria-label="Recipe source">{[['ACCOUNT', '🧺 Mine'], ['CATALOG', '📚 Catalog']].map(([k, l]) => <button key={k} className={src === k ? 'on' : ''} onClick={() => { if (src !== k) { setSrc(k); reset(); } }}>{l}</button>)}</div>
-          <button className="round-btn add" title="New recipe" aria-label="New recipe" onClick={() => edit(null)}>+</button></>}
+          <div className="seg srctoggle" data-tour="recipes-source" role="group" aria-label="Recipe source">{[['ACCOUNT', '🧺 Mine'], ['CATALOG', '📚 Catalog']].map(([k, l]) => <button key={k} className={src === k ? 'on' : ''} onClick={() => { if (src !== k) { setSrc(k); reset(); } }}>{l}</button>)}</div>
+          <button className="round-btn add" data-tour="recipes-new" title="New recipe" aria-label="New recipe" onClick={() => edit(null)}>+</button></>}
         query={query} onQuery={v => setQuery(v.toLowerCase())} placeholder="Search recipes…"
         sort={{ value: sort, onChange: setSort, options: [['name', 'Sort: A–Z'], ['newest', 'Sort: Newest'], ['kcal', 'Sort: Calories ↓'], ['-kcal', 'Sort: Calories ↑'], ['protein', 'Sort: Protein ↓'], ['carbs', 'Sort: Carbs ↓'], ['fat', 'Sort: Fat ↓']] }}
         view={{ value: view, onChange: setView, first: 'grid', second: 'list' }}
@@ -209,7 +211,7 @@ export default function Recipes() {
       {shown.length === 0 ? <div className="card" style={{ textAlign: 'center', marginTop: 14 }}><div style={{ fontSize: 40 }}>🍳</div><p className="muted">{list.length ? 'No recipes match.' : src === 'ACCOUNT' ? 'No recipes yet. Create one, copy from the catalog, or import a file.' : 'No catalog recipes.'}</p></div> : (
         <div className={view === 'list' ? 'recipe-list' : 'recipe-grid'} style={{ marginTop: 14 }}>
           {shown.map(r => view === 'list' ? (
-            <div key={r.id} className="card recipe-row" style={{ '--c': MEAL_META[r.category]?.[1] ?? 'var(--brand)' }} tabIndex={0} role="button" onClick={() => open(r)} onKeyDown={e => { if (e.key === 'Enter') open(r); }}>
+            <div key={r.id} data-tour="recipes-card" className="card recipe-row" style={{ '--c': MEAL_META[r.category]?.[1] ?? 'var(--brand)' }} tabIndex={0} role="button" onClick={() => open(r)} onKeyDown={e => { if (e.key === 'Enter') open(r); }}>
               {recipeImage(r) ? <img className="rthumb" src={recipeImage(r)} alt="" loading="lazy" /> : <div className="rthumb ph">🍽</div>}
               <div className="rmain">
                 <h3>{r.name}</h3>
@@ -223,7 +225,7 @@ export default function Recipes() {
               <span className="chev">›</span>
             </div>
           ) : (
-            <div key={r.id} className="card recipe-card" onClick={() => open(r)}>
+            <div key={r.id} data-tour="recipes-card" className="card recipe-card" onClick={() => open(r)}>
               {recipeImage(r) ? <img className="thumb" src={recipeImage(r)} alt="" loading="lazy" /> : <div className="thumb">🍽</div>}
               <div className="row between" style={{ marginTop: 10, flexWrap: 'nowrap', alignItems: 'flex-start' }}>
                 <h3 style={{ fontSize: 16 }}>{r.name}</h3>

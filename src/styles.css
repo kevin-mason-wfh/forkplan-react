@@ -787,3 +787,48 @@ nav.side .logo img{width:28px;height:28px;border-radius:7px;display:block}
 .auth{text-align:center}.auth form,.auth .card{text-align:left}.auth-logo{width:96px;height:96px;border-radius:22px;display:block;margin:0 auto 12px}.auth h1{margin-bottom:20px}
 @media (prefers-color-scheme:dark){.auth p a{color:#fff}}
 nav.side .useremail{font-size:12px;color:var(--muted);padding:0 12px 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---- onboarding tour (src/Tour.jsx) ---- */
+.tour-block{position:fixed;inset:0;z-index:200}
+.tour-dim{position:fixed;inset:0;z-index:201;background:#000a;pointer-events:none}
+.tour-hole{position:fixed;z-index:201;border-radius:14px;box-shadow:0 0 0 3px var(--brand),0 0 0 9999px #000a;pointer-events:none;transition:left .25s,top .25s,width .25s,height .25s}
+.tour-bubble{position:fixed;z-index:202;width:min(360px,calc(100vw - 32px));background:var(--card);color:var(--ink);border-radius:18px;padding:20px;box-shadow:0 14px 40px #0006;font-size:16px;line-height:1.45}
+.tour-bubble h3{font-size:19px;margin:0 0 6px}.tour-bubble p{margin:0}
+.tour-step{font-size:13px;font-weight:600;color:var(--brand);margin-bottom:6px}
+.tour-off{display:flex;gap:10px;align-items:center;margin:16px 0 0;font-size:15px;color:var(--muted);cursor:pointer}
+.tour-off input{width:20px;height:20px;margin:0;accent-color:var(--brand);flex:none}
+.tour-foot{display:flex;gap:8px;align-items:center;margin-top:16px}.tour-foot .btn{padding:11px 20px;font-size:15px}
+.tour-skip{margin-right:auto;background:none;border:0;padding:10px 0;color:var(--muted);font-size:15px;text-decoration:underline;cursor:pointer}
+@media (prefers-reduced-motion:reduce){.tour-hole{transition:none}}
+@media print{.tour-block,.tour-dim,.tour-hole,.tour-bubble{display:none!important}}
+
+/* labelled "eaten" toggle on meal cards */
+.eat-btn{display:flex;flex-direction:column;align-items:center;gap:3px;align-self:center;flex:none;background:none;border:0;padding:0;cursor:pointer;color:var(--muted);font-size:11px;font-weight:600;min-width:38px}
+.eat-btn .check-c{align-self:auto;font-style:normal}
+.eat-btn[aria-pressed=true] small{color:var(--ink)}
+
+/* empty states with one clear action */
+.empty-cta{text-align:center;padding:32px 20px}.empty-cta p{max-width:440px;margin:6px auto 18px;font-size:16px;line-height:1.45}
+.empty-cta .empty-ic{font-size:40px}.empty-cta .btn{padding:12px 22px;font-size:16px}
+
+/* checkbox option with a hint line (Shopping → New list) */
+.opt-check{display:flex;gap:12px;align-items:flex-start;margin:14px 0 4px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;color:var(--ink);font-size:15px;cursor:pointer}
+.opt-check input{width:20px;height:20px;margin:1px 0 0;accent-color:var(--brand);flex:none}
+.opt-check small{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+
+/* Pantry: Meal suggestions is a button where there's room, a ⋯ menu item otherwise */
+.sug-btn{white-space:nowrap}.menu-pop .sug-menu{display:none}
+@media (max-width:640px){.sug-btn{display:none}.menu-pop .sug-menu{display:block}}
+@media print{.sug-btn{display:none!important}}
+
+/* type-to-search picker (ui.jsx SearchPick) */
+.spick{position:relative;min-width:0}
+.spick-list{list-style:none;margin:4px 0 0;padding:4px;max-height:240px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px #0002}
+.spick-list li{padding:10px 12px;border-radius:8px;cursor:pointer;font-size:15px}
+.spick-list li.hi{background:var(--fill)}.spick-list li.sel{color:var(--brand);font-weight:600}
+.spick-list .spick-none{color:var(--muted);cursor:default}
+
+/* Shopping: meal plan changed since the list was made (API is_out_of_date) */
+.plan-changed{display:flex;align-items:center;gap:12px;padding:14px 16px;border-color:var(--brand);background:var(--brand-l)}
+.plan-changed-ic{font-size:24px}.plan-changed b{font-size:15px}.plan-changed .btn{flex:none;padding:10px 16px}
+@media (max-width:560px){.plan-changed{flex-wrap:wrap}.plan-changed .btn{width:100%}}

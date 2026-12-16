@@ -7,7 +7,7 @@ import { suggest } from '../stats.js';
 import { loadIngredients } from '../lookup.js';
 import { Detail, Editor } from './Ingredients.jsx';
 import ListToolbar from '../ListToolbar.jsx';
-import { Field, Loader, Page, Select, TrashIcon, num, useAsync, useUI } from '../ui.jsx';
+import { Field, Loader, Page, SearchPick, Select, TrashIcon, num, useAsync, useUI } from '../ui.jsx';
 
 export const CAT = {
   MEAT: ['🥩', '#c2410c'], SEAFOOD: ['🐟', '#0369a1'], DAIRY: ['🧀', '#ca8a04'], EGGS: ['🥚', '#d97706'],
@@ -34,13 +34,10 @@ function NewPantry({ close, onDone }) {
 
 function AddItem({ pantry, ing, close, onDone }) {
   const { run } = useUI();
-  const [q, setQ] = useState('');
-  const options = ing.list.filter(i => i.name.toLowerCase().includes(q)).slice(0, 200).map(i => [`${i.source}:${i.id}`, `${i.name} (${i.unit})${i.source === 'CATALOG' ? ' · catalog' : ''}`]);
-  const [sel, setSel] = useState(''); const [qty, setQty] = useState(1);
-  const cur = options.find(o => o[0] === sel)?.[0] ?? options[0]?.[0] ?? '';
+  const items = ing.list.map(i => ({ key: `${i.source}:${i.id}`, label: `${i.name} (${i.unit})${i.source === 'CATALOG' ? ' · catalog' : ''}` }));
+  const [cur, setCur] = useState(''); const [qty, setQty] = useState(1);
   return (<>
-    <Field label="Search"><input placeholder="Filter ingredients…" value={q} onChange={e => setQ(e.target.value.toLowerCase())} /></Field>
-    <Field label="Ingredient"><Select value={cur} onChange={e => setSel(e.target.value)} options={options.length ? options : [['', 'No matches']]} /></Field>
+    <Field label="Food"><SearchPick autoFocus items={items} value={cur} onChange={setCur} placeholder="Type to search, e.g. eggs" /></Field>
     <Field label="Quantity"><input type="number" min="0" step="any" value={qty} onChange={e => setQty(e.target.value)} /></Field>
     <button className="btn" disabled={!cur} style={{ marginTop: 12 }} onClick={async () => { const [s, ...id] = cur.split(':'); if (await run(() => api.addPantryItem(pantry.id, s, id.join(':'), +qty))) { close(); onDone(); } }}>Add</button></>);
 }
@@ -112,24 +109,27 @@ export default function Pantry() {
   const showCard = it => { if (!it.info) return;
     const edit = x => openModal('Edit ingredient', close => <Editor existing={x} close={close} onSaved={() => { lists.reload(); detail.reload(); }} />);
     openModal(it.info.name, close => <Detail x={it.info} src={it.src} close={close} onEdit={edit} />); };
+  const openSuggestions = () => openModal('Meal suggestions', close => <Suggestions items={pantry.items ?? []} ing={ing} close={close} />, { sheet: true });
+  const createFirst = async () => { const r = await run(() => api.createPantry('Kitchen'), 'Pantry created'); if (r) { setSelected(r.id); lists.reload(); } };
   const step = async (it, d) => { const fn = d < 0 ? api.reducePantryItem : api.addPantryItem; if (await run(() => fn(pantry.id, it.src, it.id, Math.abs(d)))) detail.reload(); };
 
   const actions = (<>
+    {pantry && <button className="btn ghost sug-btn" data-tour="pantry-suggest" onClick={openSuggestions}>🍳 Meal suggestions</button>}
     {pantries.length > 0 && <Select style={{ width: 'auto' }} value={selected ?? ''} onChange={e => { setSelected(e.target.value); setCat('ALL'); setQuery(''); }} options={pantries.map(p => [p.id, p.name])} />}
     <details className="menu no-print">
-      <summary className="round-btn" aria-label="Pantry options">⋯</summary>
+      <summary className="round-btn" aria-label="Pantry options" data-tour="pantry-more">⋯</summary>
       <div className="menu-backdrop" onClick={e => e.currentTarget.parentElement.removeAttribute('open')} />
       <div className="menu-pop" onClick={e => e.currentTarget.parentElement.removeAttribute('open')}>
         <button onClick={() => openModal('New pantry', close => <NewPantry close={close} onDone={id => { setSelected(id); lists.reload(); }} />)}>➕ New pantry</button>
-        {pantry && <button onClick={() => openModal('Meal suggestions', close => <Suggestions items={pantry.items ?? []} ing={ing} close={close} />, { sheet: true })}>🍳 Meal suggestions</button>}
+        {pantry && <button className="sug-menu" onClick={openSuggestions}>🍳 Meal suggestions</button>}
         {pantry && <button className="danger" onClick={async () => { if (await confirm(`Delete pantry "${pantry.name}"?`) && await run(() => api.deletePantry(pantry.id), 'Deleted')) { setSelected(null); lists.reload(); } }}>🗑️ Delete pantry</button>}
       </div>
     </details>
-    {pantry && <button className="round-btn add" title="Add item" aria-label="Add item" onClick={() => openModal('Add to pantry', close => <AddItem pantry={pantry} ing={ing} close={close} onDone={detail.reload} />)}>+</button>}
+    {pantry && <button className="round-btn add" data-tour="pantry-add" title="Add item" aria-label="Add item" onClick={() => openModal('Add to pantry', close => <AddItem pantry={pantry} ing={ing} close={close} onDone={detail.reload} />)}>+</button>}
   </>);
   return (
     <Page title="Pantry" fill actions={actions} state={[lists, detail]} busy={!selected && pantries.length > 0}>
-      {!selected ? <div className="card"><p>No pantry yet — create one to track what you have at home.</p></div> : !pantry ? (detail.error ? <div className="card"><p>Couldn't load pantry: {detail.error.message}</p></div> : null) : (<>
+      {!selected ? <div className="card empty-cta"><div className="empty-ic">🥫</div><p>Your pantry is a list of the food you have at home. Set it up to see what you can cook and to leave those items off your shopping list.</p><button className="btn" data-tour="pantry-create" onClick={createFirst}>Create my pantry</button></div> : !pantry ? (detail.error ? <div className="card"><p>Couldn't load pantry: {detail.error.message}</p></div> : null) : (<>
         <ListToolbar
           query={query} onQuery={setQuery} placeholder="Search pantry…"
           cats={INGREDIENT_CATEGORIES.filter(c => byCat(c).length || cat === c).map(c => ({ key: c, label: title(c), emoji: catMeta(c)[0], color: catMeta(c)[1], count: byCat(c).length }))} cat={cat} onCat={setCat} total={found.length}
@@ -143,7 +143,7 @@ export default function Pantry() {
                 <button className="icon-btn danger pdel" title="Remove" aria-label="Remove" onClick={async e => { e.stopPropagation(); if (await run(() => api.removePantryItem(pantry.id, it.src, it.id))) detail.reload(); }}><TrashIcon /></button>
                 <div className="pemoji">{e}</div>
                 <div className="pname" title={it.info?.name ?? it.id}>{it.info?.name ?? it.id}</div>
-                <div className="pstock" onClick={e => e.stopPropagation()}>
+                <div className="pstock" data-tour="pantry-stock" onClick={e => e.stopPropagation()}>
                   <button onClick={() => step(it, -s)} aria-label="Decrease">−</button>
                   <StockEditor it={it} onSet={setStock} /><span className="punit">{it.info?.unit ?? ''}</span>
                   <button onClick={() => step(it, s)} aria-label="Increase">+</button>
