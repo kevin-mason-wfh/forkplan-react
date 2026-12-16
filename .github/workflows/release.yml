@@ -1,62 +1,147 @@
-name: Release
-# Cut a release:  npm version minor && git push --follow-tags     (creates tag vX.Y.Z)
+name: Release (production)
+# Production deploys only when a GitHub Release is published from main, and only after
+# a reviewer approves the `production` environment. Dev is deployed separately by deploy-dev.yml.
+#
+#   Release:   gh release create v1.2.0 --target main --generate-notes
+#   Rollback:  Actions → "Release (production)" → Run workflow → tag of an earlier release
+#
+# One-time AWS and GitHub setup: docs/PRODUCTION_SETUP.md
 on:
-  push:
-    tags: ['v*.*.*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to deploy (e.g. v1.1.0). Use an earlier tag to roll back.
+        required: true
 permissions:
-  contents: write   # GitHub Release
-  id-token: write   # AWS OIDC (no long-lived keys)
-concurrency: release
+  contents: read
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 env:
   AWS_REGION: eu-west-2
-  BRANCH: main
+  AMPLIFY_BRANCH: prod
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
 jobs:
-  build:
+  # Fast checks before anyone is asked to approve the deployment.
+  check:
+    if: ${{ !github.event.release.prerelease }}   # pre-releases never go to production
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { ref: '${{ env.TAG }}', fetch-depth: 0 }
+      - name: Tag must be a semver release on main
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag '$TAG' is not vX.Y.Z"; exit 1; }
+          git fetch -q origin main
+          git merge-base --is-ancestor "$(git rev-parse "$TAG^{commit}")" origin/main \
+            || { echo "::error::$TAG is not on main. Release only from main."; exit 1; }
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: npm }
       - run: npm ci
       - run: npm run build
-      - name: Package
-        run: cd dist && zip -qr ../forkplan-web-${{ github.ref_name }}.zip .
-      - uses: actions/upload-artifact@v4
-        with: { name: dist, path: forkplan-web-*.zip }
+      - run: npm audit --omit=dev --audit-level=high
 
   deploy:
-    needs: build
+    needs: check
     runs-on: ubuntu-latest
-    environment: production   # add required reviewers in repo settings for a manual approval gate
+    environment:
+      name: production   # required reviewers on this environment give the manual approval gate
+      url: ${{ steps.deploy.outputs.url }}
+    permissions:
+      contents: write   # attach the build to the GitHub Release
+      id-token: write   # AWS OIDC (no long-lived keys)
     steps:
-      - uses: actions/download-artifact@v4
-        with: { name: dist }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.TAG }}' }
+
+      - name: Check production settings
+        env:
+          APP_ID: ${{ vars.AMPLIFY_APP_ID }}
+          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          API: ${{ vars.FORKPLAN_API }}
+        run: |
+          set -euo pipefail
+          for v in APP_ID ROLE API; do
+            [[ -n "${!v}" ]] || { echo "::error::Variable for $v is not set on the 'production' environment"; exit 1; }
+          done
+          [[ "$API" == https://* ]] || { echo "::error::FORKPLAN_API must be an https URL"; exit 1; }
+          [[ "${API%/}" != */dev ]] || { echo "::error::FORKPLAN_API points at a /dev stage. Production must use the production API."; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_IMAGE_BASE: ${{ vars.VITE_IMAGE_BASE }}
+      - name: Package
+        run: cd dist && zip -qr "../forkplan-web-$TAG.zip" .
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - name: Deploy to Amplify
-        env: { APP_ID: '${{ vars.AMPLIFY_APP_ID }}' }
+
+      - name: Point /api at the production backend
+        env:
+          APP_ID: ${{ vars.AMPLIFY_APP_ID }}
+          API: ${{ vars.FORKPLAN_API }}
         run: |
           set -euo pipefail
-          read -r JOB_ID URL < <(aws amplify create-deployment --app-id "$APP_ID" --branch-name "$BRANCH" --query '[jobId,zipUploadUrl]' --output text)
-          curl -fsS -T forkplan-web-*.zip "$URL" >/dev/null
-          aws amplify start-deployment --app-id "$APP_ID" --branch-name "$BRANCH" --job-id "$JOB_ID" >/dev/null
-          for _ in $(seq 1 60); do
-            S=$(aws amplify get-job --app-id "$APP_ID" --branch-name "$BRANCH" --job-id "$JOB_ID" --query job.summary.status --output text)
-            [[ $S == SUCCEED ]] && exit 0
-            [[ $S == FAILED || $S == CANCELLED ]] && { echo "Deployment $S"; exit 1; }
+          CURRENT=$(aws amplify get-app --app-id "$APP_ID" --query app.customRules --output json)
+          WANTED=$(jq -c --arg t "${API%/}/<*>" '
+            if any(.[]; .source == "/api/<*>")
+            then map(if .source == "/api/<*>" then .target = $t else . end)
+            else [{source: "/api/<*>", target: $t, status: "200"}] + . end' <<<"$CURRENT")
+          if [[ "$(jq -cS . <<<"$CURRENT")" == "$(jq -cS . <<<"$WANTED")" ]]; then
+            echo "/api rewrite already points at $API"
+          else
+            aws amplify update-app --app-id "$APP_ID" --custom-rules "$WANTED" >/dev/null
+            echo "/api rewrite now points at $API"
+          fi
+
+      - name: Deploy to Amplify
+        id: deploy
+        env:
+          APP_ID: ${{ vars.AMPLIFY_APP_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          read -r JOB_ID URL < <(aws amplify create-deployment --app-id "$APP_ID" --branch-name "$AMPLIFY_BRANCH" --query '[jobId,zipUploadUrl]' --output text)
+          curl -fsS -T "forkplan-web-$TAG.zip" "$URL" >/dev/null
+          aws amplify start-deployment --app-id "$APP_ID" --branch-name "$AMPLIFY_BRANCH" --job-id "$JOB_ID" >/dev/null
+          for _ in $(seq 1 90); do
+            S=$(aws amplify get-job --app-id "$APP_ID" --branch-name "$AMPLIFY_BRANCH" --job-id "$JOB_ID" --query job.summary.status --output text)
+            if [[ $S == SUCCEED ]]; then
+              SITE="${SITE_URL:-https://${AMPLIFY_BRANCH}.${APP_ID}.amplifyapp.com}"
+              echo "url=${SITE%/}" >> "$GITHUB_OUTPUT"
+              echo "Deployed $TAG (Amplify job $JOB_ID) to $SITE"
+              exit 0
+            fi
+            [[ $S == FAILED || $S == CANCELLED ]] && { echo "::error::Amplify deployment $S (job $JOB_ID)"; exit 1; }
             sleep 5
           done
-          echo "Timed out"; exit 1
+          echo "::error::Timed out waiting for Amplify job $JOB_ID"; exit 1
 
-  github-release:
-    needs: deploy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: dist }
-      - uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: forkplan-web-*.zip
+      - name: Smoke test
+        env:
+          SITE: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          # The page must load and reference this build's main script.
+          ASSET=$(grep -o 'assets/index-[^"]*\.js' dist/index.html | head -1)
+          for _ in $(seq 1 12); do
+            if PAGE=$(curl -fsS "$SITE/") && grep -q "$ASSET" <<<"$PAGE" && curl -fsS -o /dev/null "$SITE/$ASSET"; then
+              echo "OK: $SITE serves $ASSET"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$SITE is not serving the new build"; exit 1
+
+      - name: Attach build to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "forkplan-web-$TAG.zip" --clobber --repo "$GITHUB_REPOSITORY"

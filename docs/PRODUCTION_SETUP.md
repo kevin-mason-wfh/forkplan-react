@@ -1,40 +1,48 @@
-# Setting up Production (to do later)
+# Production setup and release process
 
-Only **dev** exists today. This is the checklist for adding **prod** when ready.
 Account `975046659930`, region `eu-west-2`, repo `kevin-mason-wfh/forkplan-react`.
 
-## Current dev setup (reference)
+## Pipeline at a glance
 
-| Item | Value |
-|---|---|
-| Amplify app | `forkplan-web-dev` (`d2uc15t23lyyjz`), branch `dev`, stage `DEVELOPMENT` |
-| IAM role | `forkplan-web-ci-dev-deploy` (trusts GitHub environment `dev` only) |
-| GitHub environment `dev` vars | `AMPLIFY_APP_ID`, `AWS_DEPLOY_ROLE_ARN`, `FORKPLAN_API`, `VITE_IMAGE_BASE` |
-| Trigger | merge to `main` deploys to dev |
+| | Dev | Production |
+|---|---|---|
+| Workflow | `.github/workflows/deploy-dev.yml` | `.github/workflows/release.yml` |
+| Trigger | merge to `main` | publish a GitHub Release from `main` |
+| Approval | none | required reviewer on the `production` environment |
+| Amplify app / branch | `forkplan-web-dev` (`d2uc15t23lyyjz`) / `dev` | `forkplan-web-prod` / `prod` |
+| IAM role | `forkplan-web-ci-dev-deploy` | `forkplan-web-ci-prod-deploy` |
+| GitHub environment | `dev` | `production` |
 
-## Release model
-
-Production deploys only when you **publish a GitHub Release** whose tag points at `main`,
-and only after a reviewer approves the `production` environment.
+Every PR runs `ci.yml` (build and audit). A merge to `main` deploys to dev. When dev looks good, release it:
 
 ```
 gh release create v1.0.0 --target main --generate-notes
 ```
 
-## Steps
+`release.yml` then:
+1. **check**: fails unless the tag is `vX.Y.Z` and its commit is on `main`, then builds and runs `npm audit`. Pre-releases are skipped.
+2. **deploy**: waits for approval on the `production` environment, then:
+   - checks the production variables are set, and that `FORKPLAN_API` is not a `/dev` stage;
+   - builds with the production `VITE_IMAGE_BASE`;
+   - sets the Amplify `/api/<*>` rewrite to `FORKPLAN_API`, so the backend URL lives in one place (the GitHub variable);
+   - deploys to the Amplify `prod` branch and waits for it;
+   - smoke-tests that the site serves the new build;
+   - attaches `forkplan-web-vX.Y.Z.zip` to the GitHub Release.
+
+## One-time setup
 
 ### 1. Production backend API
-Decide the prod API Gateway URL. The default in `deploy.sh` and `vite.config.js` is the `/dev` stage, so do not reuse it for prod.
+Today the only backend is `forkplan-api-dev` (`kt7490x9c3`, stage `dev`). Production needs its own API (a separate stack, or at least a `prod` stage with its own data and Cognito pool). The workflow refuses to deploy while `FORKPLAN_API` points at a `/dev` stage.
 
 ### 2. Create the prod Amplify app
 ```
 ENV_NAME=prod FORKPLAN_API=https://<prod-api>/<stage> bash deploy.sh
 ```
-This creates `forkplan-web-prod`, branch `prod`, stage `PRODUCTION`, and the `/api` proxy and SPA rewrite rules, and writes the app ID to `.amplify-app-id.prod`.
-Note the app ID. Consider `BASIC_AUTH` until launch, and a custom domain in the Amplify console.
+This creates `forkplan-web-prod`, branch `prod`, stage `PRODUCTION`, with the `/api` proxy and SPA rewrite rules, does a first deploy from your machine, and writes the app ID to `.amplify-app-id.prod`.
+Consider `BASIC_AUTH="user:password"` until launch. Add your custom domain in the Amplify console (Hosting → Custom domains).
 
 ### 3. Create the prod IAM role
-Same OIDC provider (already exists). Replace `<PROD_APP_ID>`.
+The GitHub OIDC provider already exists. Replace `<PROD_APP_ID>`.
 
 ```
 cat > trust-prod.json <<'EOF'
@@ -48,40 +56,40 @@ EOF
 
 cat > policy-prod.json <<'EOF'
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
- "Action":["amplify:CreateDeployment","amplify:StartDeployment","amplify:GetJob","amplify:GetBranch"],
+ "Action":["amplify:CreateDeployment","amplify:StartDeployment","amplify:GetJob","amplify:GetBranch",
+           "amplify:GetApp","amplify:UpdateApp"],
  "Resource":["arn:aws:amplify:eu-west-2:975046659930:apps/<PROD_APP_ID>",
              "arn:aws:amplify:eu-west-2:975046659930:apps/<PROD_APP_ID>/*"]}]}
 EOF
 
 aws iam create-role --role-name forkplan-web-ci-prod-deploy --assume-role-policy-document file://trust-prod.json
 aws iam put-role-policy --role-name forkplan-web-ci-prod-deploy --policy-name amplify-deploy-prod --policy-document file://policy-prod.json
+rm trust-prod.json policy-prod.json
 ```
 
+The role can only be assumed by jobs running in the `production` environment, and only touches the prod Amplify app.
+
 ### 4. GitHub environment `production`
-Settings, Environments, New environment `production`:
+```
+gh api -X PUT repos/kevin-mason-wfh/forkplan-react/environments/production
+gh variable set AMPLIFY_APP_ID      -e production -b <PROD_APP_ID>
+gh variable set AWS_DEPLOY_ROLE_ARN -e production -b arn:aws:iam::975046659930:role/forkplan-web-ci-prod-deploy
+gh variable set FORKPLAN_API        -e production -b https://<prod-api>/<stage>
+gh variable set VITE_IMAGE_BASE     -e production -b https://<prod-image-cdn>
+gh variable set SITE_URL            -e production -b https://<your-domain>   # optional; default is the amplifyapp.com URL
+```
 
-| Variable | Value |
-|---|---|
-| `AMPLIFY_APP_ID` | prod app ID from step 2 |
-| `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::975046659930:role/forkplan-web-ci-prod-deploy` |
-| `FORKPLAN_API` | prod API URL |
-| `VITE_IMAGE_BASE` | prod image CDN URL |
-
-Protection: enable **Required reviewers** (you), tick "Prevent self-review" only if you have a second reviewer, and set **Deployment branches and tags** to selected tags matching `v*`.
+Then in Settings → Environments → `production`:
+- **Required reviewers**: you. Tick "Prevent self-review" only if there is a second reviewer.
+- **Deployment branches and tags**: selected; add tag rule `v*` (releases) and branch rule `main` (manual redeploy and rollback runs start from `main`).
 
 ### 5. Repo protection
-- Ruleset on `main`: require PR and the `CI` check to pass.
-- Tag ruleset on `v*`: restrict creation to admins.
+- Ruleset on `main`: require a PR and the `CI / build` check to pass.
+- Tag ruleset on `v*`: restrict creation, update and deletion to admins.
 
-### 6. Release workflow
-`.github/workflows/release.yml` should:
-- trigger on `release: types: [published]` (not tag push);
-- fail unless the tagged commit is reachable from `origin/main`;
-- use `environment: production` for the deploy job and read the vars above (the Amplify branch `prod` is hardcoded, not a variable);
-- attach the built zip to the existing release instead of creating a new one.
-
-### 7. First release
-Verify dev, then `gh release create v1.0.0 --target main --generate-notes`, approve the deployment, and smoke test the prod URL.
+### 6. First release
+Check dev, then `gh release create v1.0.0 --target main --generate-notes`, approve the deployment in the Actions tab, and smoke-test the prod URL (sign in, load recipes, images).
 
 ## Rollback
-Re-run the workflow for the previous release, or in the Amplify console redeploy a previous build of the `prod` branch.
+Actions → **Release (production)** → Run workflow (branch `main`) → enter an earlier tag such as `v1.0.0`. It goes through the same approval and redeploys that release's code.
+For an instant rollback without a rebuild, redeploy an earlier job of the `prod` branch in the Amplify console.
